@@ -1,0 +1,7 @@
+aiogram==3.*
+python-dotenv==1.*
+aiosqlite==0.*
+pydantic-settings==2.*
+fastapi==0.*
+uvicorn==0.*
+python-multipart==0.*
