@@ -8,6 +8,10 @@ class Settings(BaseSettings):
     telegram_bot_token: str
     manager_chat_id: int | None = None
     manager_thread_id: int | None = None
+    # Отдельные топики супергруппы: чаты с клиентами и проблемы.
+    # Если не заданы — используется manager_thread_id (или корень группы).
+    chats_thread_id: int | None = None
+    problems_thread_id: int | None = None
 
     company_name: str = "PRO-CHISTKA"
     company_site: str = "https://pro-chistka.pro"
@@ -26,7 +30,7 @@ class Settings(BaseSettings):
     review_2gis_url: str = ""
     work_reminder_hours: float = 24
 
-    @field_validator("manager_chat_id", "manager_thread_id", mode="before")
+    @field_validator("manager_chat_id", "manager_thread_id", "chats_thread_id", "problems_thread_id", mode="before")
     @classmethod
     def empty_int_to_none(cls, value):
         if value in (None, "", "None", "none", "null", "NULL"):

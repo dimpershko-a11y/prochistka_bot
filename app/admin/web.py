@@ -38,10 +38,23 @@ from app.core.catalog import (
     update_tariff,
 )
 from app.core.config import settings
-from app.db.database import CREATE_CHAT_MESSAGES_SQL, CREATE_CHAT_SESSIONS_SQL, CREATE_MANAGERS_SQL, CREATE_TABLE_SQL
+from app.db.database import (
+    CHAT_SESSIONS_MIGRATIONS,
+    CREATE_CHAT_MESSAGES_SQL,
+    CREATE_CHAT_SESSIONS_SQL,
+    CREATE_INDEXES_SQL,
+    CREATE_MANAGER_STATE_SQL,
+    CREATE_MANAGERS_SQL,
+    CREATE_PROBLEMS_SQL,
+    CREATE_REVIEWS_SQL,
+    CREATE_TABLE_SQL,
+    LEADS_MIGRATIONS,
+)
 
 security = HTTPBasic()
 app = FastAPI(title="PRO-CHISTKA Admin")
+
+DEFAULT_PASSWORD_WARNING = settings.admin_password == "change_me"
 
 
 def require_auth(credentials: HTTPBasicCredentials = Depends(security)) -> str:
@@ -71,50 +84,70 @@ CHAT_STATUS_LABELS = {
     "in_work": "в работе",
     "closed": "закрыт",
 }
+PROBLEM_STATUS_LABELS = {
+    "new": "новая",
+    "in_work": "в работе",
+    "resolved": "решена",
+}
 STATUS_BADGE_CLASS = {
     "done": "ok",
     "closed": "ok",
+    "resolved": "ok",
     "in_work": "warn",
     "cancelled": "off",
 }
+# Новая проблема — это тревога, поэтому у проблем свой набор цветов.
+PROBLEM_BADGE_CLASS = {
+    "new": "off",
+    "in_work": "warn",
+    "resolved": "ok",
+}
 
 
-def status_badge(status: str | None, labels: dict[str, str]) -> str:
+def status_badge(status: str | None, labels: dict[str, str], badge_classes: dict[str, str] | None = None) -> str:
     key = status or "new"
-    css_class = STATUS_BADGE_CLASS.get(key, "")
+    css_class = (badge_classes or STATUS_BADGE_CLASS).get(key, "")
     label = labels.get(key, key)
     return f'<span class="badge {css_class}">{e(label)}</span>'.replace('class="badge "', 'class="badge"')
+
+
+# Схема и миграции выполняются один раз за процесс, а не на каждый HTTP-запрос.
+_schema_ready = False
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    conn.execute(CREATE_TABLE_SQL)
+    conn.execute(CREATE_CHAT_SESSIONS_SQL)
+    conn.execute(CREATE_CHAT_MESSAGES_SQL)
+    conn.execute(CREATE_MANAGERS_SQL)
+    conn.execute(CREATE_MANAGER_STATE_SQL)
+    conn.execute(CREATE_REVIEWS_SQL)
+    conn.execute(CREATE_PROBLEMS_SQL)
+
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
+    for column, sql in LEADS_MIGRATIONS.items():
+        if column not in columns:
+            conn.execute(sql)
+
+    chat_columns = {row[1] for row in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
+    for column, sql in CHAT_SESSIONS_MIGRATIONS.items():
+        if column not in chat_columns:
+            conn.execute(sql)
+
+    for sql in CREATE_INDEXES_SQL:
+        conn.execute(sql)
+    conn.commit()
+    _schema_ready = True
 
 
 def db_conn() -> sqlite3.Connection:
     Path(settings.database_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(settings.database_path)
     conn.row_factory = sqlite3.Row
-    conn.execute(CREATE_TABLE_SQL)
-    conn.execute(CREATE_CHAT_SESSIONS_SQL)
-    conn.execute(CREATE_CHAT_MESSAGES_SQL)
-    conn.execute(CREATE_MANAGERS_SQL)
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
-    migrations = {
-        "status": "ALTER TABLE leads ADD COLUMN status TEXT DEFAULT 'new'",
-        "attachments": "ALTER TABLE leads ADD COLUMN attachments TEXT",
-        "status_updated_at": "ALTER TABLE leads ADD COLUMN status_updated_at TEXT",
-        "reminder_sent_at": "ALTER TABLE leads ADD COLUMN reminder_sent_at TEXT",
-    }
-    for column, sql in migrations.items():
-        if column not in columns:
-            conn.execute(sql)
-
-    chat_columns = {row[1] for row in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
-    chat_migrations = {
-        "client_phone": "ALTER TABLE chat_sessions ADD COLUMN client_phone TEXT",
-        "closed_at": "ALTER TABLE chat_sessions ADD COLUMN closed_at TEXT",
-        "manager_username": "ALTER TABLE chat_sessions ADD COLUMN manager_username TEXT",
-    }
-    for column, sql in chat_migrations.items():
-        if column not in chat_columns:
-            conn.execute(sql)
-    conn.commit()
+    _ensure_schema(conn)
     return conn
 
 
@@ -190,6 +223,8 @@ def page(title: str, body: str) -> HTMLResponse:
     <a href="/">Главная</a>
     <a href="/leads">Заявки</a>
     <a href="/chats">Чаты</a>
+    <a href="/problems">Проблемы</a>
+    <a href="/reviews">Отзывы</a>
     <a href="/managers">Менеджеры</a>
     <a href="/texts">Тексты бота</a>
     <a href="/menu">Главное меню</a>
@@ -249,6 +284,9 @@ async def dashboard(_: str = Depends(require_auth)) -> HTMLResponse:
         total = conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
         chats_total = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
         managers_total = conn.execute("SELECT COUNT(*) FROM managers").fetchone()[0]
+        problems_new = conn.execute("SELECT COUNT(*) FROM problems WHERE status = 'new'").fetchone()[0]
+        problems_total = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0]
+        reviews_total = conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
         last = conn.execute("SELECT created_at FROM leads ORDER BY id DESC LIMIT 1").fetchone()
     tariffs_count = len(get_tariffs())
     addons_count = len(get_addons())
@@ -257,12 +295,19 @@ async def dashboard(_: str = Depends(require_auth)) -> HTMLResponse:
     buttons_count = len(get_menu_buttons(include_hidden=True))
     questions_count = len(get_extra_questions(include_hidden=True))
     last_text = last[0] if last else "заявок пока нет"
+    password_warning = ""
+    if DEFAULT_PASSWORD_WARNING:
+        password_warning = '<div class="card" style="border-color:var(--danger);"><h2 style="color:var(--danger);">⚠️ Смените пароль админки</h2><p>Используется пароль по умолчанию <code>change_me</code>. Задайте ADMIN_PASSWORD в файле .env.</p></div>'
+    problems_alert = f'<p style="color:var(--danger); font-weight:700;">Новых: {problems_new}</p>' if problems_new else '<p class="muted">Новых нет</p>'
     return page(
         "Главная",
         f"""
+        {password_warning}
         <div class="grid">
           <div class="card"><h2>{total}</h2><p class="muted">Всего заявок</p><p>Последняя: {e(last_text)}</p><a class="btn" href="/leads">Открыть заявки</a></div>
           <div class="card"><h2>{chats_total}</h2><p class="muted">Чатов с клиентами</p><a class="btn" href="/chats">Открыть чаты</a></div>
+          <div class="card"><h2>{problems_total}</h2><p class="muted">Проблем от клиентов</p>{problems_alert}<a class="btn" href="/problems">Открыть проблемы</a></div>
+          <div class="card"><h2>{reviews_total}</h2><p class="muted">Отзывов</p><a class="btn" href="/reviews">Открыть отзывы</a></div>
           <div class="card"><h2>{managers_total}</h2><p class="muted">Менеджеров</p><a class="btn" href="/managers">Настроить</a></div>
           <div class="card"><h2>{tariffs_count}</h2><p class="muted">Видов уборки</p><a class="btn" href="/tariffs">Редактировать</a></div>
           <div class="card"><h2>{addons_count}</h2><p class="muted">Дополнительных услуг</p><a class="btn" href="/addons">Редактировать</a></div>
@@ -330,6 +375,8 @@ async def leads(_: str = Depends(require_auth)) -> HTMLResponse:
 async def lead_detail(lead_id: int, _: str = Depends(require_auth)) -> HTMLResponse:
     with db_conn() as conn:
         row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+        lead_reviews = conn.execute("SELECT * FROM reviews WHERE lead_id = ? ORDER BY id DESC", (lead_id,)).fetchall()
+        lead_problems = conn.execute("SELECT * FROM problems WHERE lead_id = ? ORDER BY id DESC", (lead_id,)).fetchall()
     if not row:
         raise HTTPException(status_code=404, detail="Заявка не найдена")
     attachments_count = 0
@@ -359,6 +406,34 @@ async def lead_detail(lead_id: int, _: str = Depends(require_auth)) -> HTMLRespo
     ]
     rows = f"<tr><th>Статус</th><td>{status_badge(row['status'], LEAD_STATUS_LABELS)}</td></tr>"
     rows += "".join(f"<tr><th>{e(name)}</th><td>{e(value).replace(chr(10), '<br>')}</td></tr>" for name, value in fields)
+
+    reviews_card = ""
+    if lead_reviews:
+        review_rows = "".join(
+            f"<tr><td>{e(r['created_at'])}</td><td>{e(r['full_name'])}</td><td>{e(r['text']).replace(chr(10), '<br>')}</td></tr>"
+            for r in lead_reviews
+        )
+        reviews_card = f'''
+        <div class="card">
+          <h2>⭐ Отзывы по заявке</h2>
+          <table><thead><tr><th>Дата</th><th>Клиент</th><th>Отзыв</th></tr></thead><tbody>{review_rows}</tbody></table>
+        </div>
+        '''
+
+    problems_card = ""
+    if lead_problems:
+        problem_rows = "".join(
+            f"<tr><td>#{p['id']}</td><td>{e(p['created_at'])}</td><td>{status_badge(p['status'], PROBLEM_STATUS_LABELS, PROBLEM_BADGE_CLASS)}</td><td>{e(p['text']).replace(chr(10), '<br>')}</td></tr>"
+            for p in lead_problems
+        )
+        problems_card = f'''
+        <div class="card">
+          <h2>⚠️ Проблемы по заявке</h2>
+          <table><thead><tr><th>ID</th><th>Дата</th><th>Статус</th><th>Описание</th></tr></thead><tbody>{problem_rows}</tbody></table>
+          <p><a class="btn secondary" href="/problems">Все проблемы</a></p>
+        </div>
+        '''
+
     return page(
         f"Заявка #{lead_id}",
         f"""
@@ -367,6 +442,8 @@ async def lead_detail(lead_id: int, _: str = Depends(require_auth)) -> HTMLRespo
           <p><a class="btn secondary" href="/leads">← Назад к заявкам</a></p>
           <table>{rows}</table>
         </div>
+        {reviews_card}
+        {problems_card}
         """,
     )
 
@@ -1057,6 +1134,98 @@ async def chat_detail(chat_id: int, _: str = Depends(require_auth)) -> HTMLRespo
           <table>
             <thead><tr><th>Дата</th><th>Кто</th><th>Сообщение</th></tr></thead>
             <tbody>{msg_rows}</tbody>
+          </table>
+        </div>
+        """,
+    )
+
+
+@app.get("/problems", response_class=HTMLResponse)
+async def problems(_: str = Depends(require_auth)) -> HTMLResponse:
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM problems
+            ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'in_work' THEN 1 ELSE 2 END, id DESC
+            LIMIT 200
+            """
+        ).fetchall()
+    trs = ""
+    for row in rows:
+        lead_link = f'<a href="/leads/{row["lead_id"]}">#{row["lead_id"]}</a>' if row["lead_id"] else "—"
+        chat_link = f'<a href="/chats/{row["chat_session_id"]}">#{row["chat_session_id"]}</a>' if row["chat_session_id"] else "—"
+        resolve_form = ""
+        if row["status"] != "resolved":
+            resolve_form = f'''
+            <form method="post" action="/problems/{row["id"]}/resolve" onsubmit="return confirm('Отметить проблему №{row["id"]} решённой?')">
+              <button class="ok" type="submit">✅ Решена</button>
+            </form>
+            '''
+        trs += f"""
+        <tr>
+          <td>#{row['id']}</td>
+          <td>{e(row['created_at'])}<br><span class="muted">обновлена: {e(row['updated_at'])}</span></td>
+          <td>{e(row['client_full_name'])}<br><span class="muted">{e(row['client_username'])}</span><br><span class="muted">{e(row['client_phone'])}</span></td>
+          <td>{lead_link}</td>
+          <td>{e(row['text']).replace(chr(10), '<br>')}</td>
+          <td>{status_badge(row['status'], PROBLEM_STATUS_LABELS, PROBLEM_BADGE_CLASS)}</td>
+          <td>{e(row['manager_full_name'] or 'не назначен')}<br>чат: {chat_link}</td>
+          <td>{resolve_form}</td>
+        </tr>
+        """
+    if not rows:
+        trs = "<tr><td colspan='8'>Проблем пока нет</td></tr>"
+    return page(
+        "Проблемы",
+        f"""
+        <div class="card">
+          <h2>Проблемы от клиентов</h2>
+          <p class="muted">Сообщения по кнопке «Сообщить о проблеме». Новые показываются первыми. Менеджер может взять проблему и открыть чат с клиентом кнопками в Telegram, либо отметить решённой здесь.</p>
+          <table>
+            <thead><tr><th>ID</th><th>Дата</th><th>Клиент</th><th>Заявка</th><th>Описание</th><th>Статус</th><th>Менеджер</th><th></th></tr></thead>
+            <tbody>{trs}</tbody>
+          </table>
+        </div>
+        """,
+    )
+
+
+@app.post("/problems/{problem_id}/resolve")
+async def resolve_problem_admin(problem_id: int, _: str = Depends(require_auth)) -> RedirectResponse:
+    now = __import__('datetime').datetime.now().isoformat(timespec="seconds")
+    with db_conn() as conn:
+        conn.execute("UPDATE problems SET status = 'resolved', updated_at = ? WHERE id = ?", (now, problem_id))
+        conn.commit()
+    return RedirectResponse("/problems", status_code=303)
+
+
+@app.get("/reviews", response_class=HTMLResponse)
+async def reviews(_: str = Depends(require_auth)) -> HTMLResponse:
+    with db_conn() as conn:
+        rows = conn.execute("SELECT * FROM reviews ORDER BY id DESC LIMIT 200").fetchall()
+    trs = "".join(
+        f"""
+        <tr>
+          <td>#{row['id']}</td>
+          <td>{e(row['created_at'])}</td>
+          <td>{e(row['full_name'])}<br><span class="muted">{e(row['username'])}</span></td>
+          <td>{f'<a href="/leads/{row["lead_id"]}">#{row["lead_id"]}</a>' if row['lead_id'] else '—'}</td>
+          <td>{e(row['text']).replace(chr(10), '<br>')}</td>
+        </tr>
+        """
+        for row in rows
+    )
+    if not rows:
+        trs = "<tr><td colspan='5'>Отзывов пока нет</td></tr>"
+    return page(
+        "Отзывы",
+        f"""
+        <div class="card">
+          <h2>Отзывы клиентов</h2>
+          <p class="muted">Отзывы, оставленные в чате бота. Привязаны к заявке, если её удалось определить.</p>
+          <table>
+            <thead><tr><th>ID</th><th>Дата</th><th>Клиент</th><th>Заявка</th><th>Отзыв</th></tr></thead>
+            <tbody>{trs}</tbody>
           </table>
         </div>
         """,

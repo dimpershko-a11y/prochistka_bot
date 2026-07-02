@@ -129,7 +129,8 @@ def manager_lead_actions(lead_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-def review_buttons() -> InlineKeyboardMarkup:
+def review_buttons(lead_id: int | None = None) -> InlineKeyboardMarkup:
+    lead_part = lead_id if lead_id is not None else 0
     rows: list[list[InlineKeyboardButton]] = []
     if settings.review_yandex_url:
         rows.append([InlineKeyboardButton(text="⭐ Я.Карты", url=settings.review_yandex_url)])
@@ -139,7 +140,8 @@ def review_buttons() -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(text="⭐ 2ГИС", url=settings.review_2gis_url)])
     else:
         rows.append([InlineKeyboardButton(text="⭐ 2ГИС", callback_data="review:no_2gis")])
-    rows.append([InlineKeyboardButton(text="✍️ Оставить отзыв в чате", callback_data="review:chat")])
+    rows.append([InlineKeyboardButton(text="✍️ Оставить отзыв в чате", callback_data=f"review:chat:{lead_part}")])
+    rows.append([InlineKeyboardButton(text="⚠️ Сообщить о проблеме", callback_data=f"problem:report:{lead_part}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -168,16 +170,51 @@ def manager_chat_actions(chat_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-def manager_private_chat_actions(chat_id: int) -> InlineKeyboardMarkup:
+# Тексты кнопок постоянного меню (reply-клавиатуры) в активном чате.
+# Кнопки показываются один раз внизу экрана, а не под каждым сообщением.
+CLIENT_CLOSE_CHAT_TEXT = "✅ Завершить чат"
+CLIENT_MAIN_MENU_TEXT = "🏠 Главное меню"
+MANAGER_MY_CHATS_TEXT = "📋 Мои чаты"
+MANAGER_CLOSE_CHAT_TEXT = "✅ Закрыть текущий чат"
+
+
+def client_chat_menu() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=CLIENT_CLOSE_CHAT_TEXT), KeyboardButton(text=CLIENT_MAIN_MENU_TEXT)]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def manager_chat_menu() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=MANAGER_MY_CHATS_TEXT), KeyboardButton(text=MANAGER_CLOSE_CHAT_TEXT)]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def manager_chat_switcher(chats: list[dict], current_chat_id: int | None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for chat in chats:
+        chat_id = int(chat["id"])
+        mark = "▶️" if chat_id == current_chat_id else "▫️"
+        name = chat.get("client_full_name") or chat.get("client_username") or "клиент"
+        rows.append([InlineKeyboardButton(text=f"{mark} Чат №{chat_id} — {name}", callback_data=f"chat:{chat_id}:switch")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def switch_to_chat_button(chat_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Закрыть чат", callback_data=f"chat:{chat_id}:close")],
+        [InlineKeyboardButton(text=f"↩️ Ответить в чат №{chat_id}", callback_data=f"chat:{chat_id}:switch")],
     ])
 
 
-def client_chat_actions(chat_id: int) -> InlineKeyboardMarkup:
+def manager_problem_actions(problem_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Завершить чат", callback_data=f"chat:{chat_id}:client_close")],
-        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="menu:start")],
+        [InlineKeyboardButton(text="👤 Взять в работу", callback_data=f"problem:{problem_id}:take")],
+        [InlineKeyboardButton(text="💬 Открыть чат с клиентом", callback_data=f"problem:{problem_id}:chat")],
+        [InlineKeyboardButton(text="✅ Решено", callback_data=f"problem:{problem_id}:resolve")],
     ])
 
 
