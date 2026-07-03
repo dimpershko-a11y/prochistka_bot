@@ -1481,9 +1481,21 @@ async def manager_problem_action(callback: CallbackQuery, bot: Bot) -> None:
         if not client_user_id:
             await callback.answer("У проблемы нет Telegram ID клиента", show_alert=True)
             return
-        # Берём проблему в работу (если ещё свободна) и открываем чат с клиентом.
+        # Открыть чат может только менеджер, за которым закреплена проблема.
+        # Свободную проблему берём атомарно; при гонке двух менеджеров второй
+        # получает отказ — иначе проблема числилась бы за одним, а чат за другим.
         if problem.get("status") == "new":
-            await take_problem(problem_id, manager_user_id, full_name)
+            ok = await take_problem(problem_id, manager_user_id, full_name)
+            if not ok:
+                fresh = await get_problem(problem_id)
+                taken_by = (fresh or {}).get("manager_full_name") or "другой менеджер"
+                await callback.answer(f"Проблему уже взял: {taken_by}", show_alert=True)
+                return
+            await register_manager(manager_user_id, full_name, username)
+        elif problem.get("manager_user_id") != manager_user_id:
+            taken_by = problem.get("manager_full_name") or "другой менеджер"
+            await callback.answer(f"Проблему ведёт: {taken_by}", show_alert=True)
+            return
         session = await get_active_chat_for_client(int(client_user_id))
         if session and session.get("status") == "in_work":
             if session.get("manager_user_id") == manager_user_id:
