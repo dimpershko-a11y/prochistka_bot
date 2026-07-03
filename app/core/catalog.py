@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import copy
 import json
+import logging
+import os
+import time
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -207,10 +211,23 @@ def ensure_catalog_file() -> None:
         data = load_catalog()
         save_catalog(data)
         return
-    path.write_text(json.dumps(_default_catalog(), ensure_ascii=False, indent=2), encoding="utf-8")
+    save_catalog(_default_catalog())
+
+
+# Кэш каталога: файл перечитывается только если изменился на диске.
+# Без кэша каждый рендер клавиатуры читал и парсил JSON заново.
+_cache: dict | None = None
+_cache_mtime: float | None = None
+
+
+def _invalidate_cache() -> None:
+    global _cache, _cache_mtime
+    _cache = None
+    _cache_mtime = None
 
 
 def load_catalog() -> dict:
+    global _cache, _cache_mtime
     path = _catalog_path()
     if not path.exists():
         data = _default_catalog()
@@ -218,8 +235,23 @@ def load_catalog() -> dict:
         return data
 
     try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = None
+    if _cache is not None and mtime is not None and mtime == _cache_mtime:
+        return copy.deepcopy(_cache)
+
+    try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
+        # Не затираем пользовательские данные дефолтами: битый файл сохраняем рядом,
+        # чтобы можно было восстановить тарифы и тексты вручную.
+        broken_path = path.with_name(path.name + f".broken.{int(time.time())}")
+        try:
+            path.replace(broken_path)
+            logging.error("catalog.json повреждён, сохранён как %s; создан каталог по умолчанию", broken_path)
+        except OSError:
+            logging.exception("catalog.json повреждён и не удалось сделать резервную копию")
         data = _default_catalog()
         save_catalog(data)
 
@@ -310,11 +342,19 @@ def load_catalog() -> dict:
         normalized_questions.append(question)
     data["extra_questions"] = normalized_questions
 
+    _cache = copy.deepcopy(data)
+    _cache_mtime = mtime
     return data
 
 
 def save_catalog(data: dict) -> None:
-    _catalog_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Атомарная запись: сначала во временный файл, затем rename.
+    # Падение процесса посреди записи не оставит битый catalog.json.
+    path = _catalog_path()
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+    _invalidate_cache()
 
 
 def _to_int_or_none(value: str | int | None) -> int | None:

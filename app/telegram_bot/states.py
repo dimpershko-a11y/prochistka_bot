@@ -22,5 +22,9 @@ class ReviewForm(StatesGroup):
     text = State()
 
 
+class ProblemForm(StatesGroup):
+    text = State()
+
+
 class ChatForm(StatesGroup):
     first_message = State()

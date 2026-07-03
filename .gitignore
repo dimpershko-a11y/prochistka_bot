@@ -1,0 +1,13 @@
+# Секреты и локальные данные — не коммитить
+.env
+*.sqlite3
+*.sqlite3-journal
+uploads/
+catalog.json.broken.*
+catalog.json.tmp
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
